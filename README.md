@@ -67,6 +67,30 @@ Call `Close()` before using `Dial()` to switch the instance to a different
 endpoint. If several instances share a provider connection quota, coordinate
 that quota in the application.
 
+### Server close codes
+
+When a read receives close code `1000` (normal closure) or `1008` (policy
+violation), the client closes the socket, clears the connected state, and
+stores a `*websocket.CloseError` with the peer's code and reason in
+`LastError()`. The automatic reader ends the session for both codes by
+default. Manual `ReadMessage()` and `ReadJSON()` retain their existing retry
+policy for `1008`. Register `OnTerminalPeerClose(func(code int, reason string))`
+to observe these closes when they end a session. The callback runs on the
+reader after detaching the old socket and is not invoked for a local
+`Close()` or for peer closes the client will retry. Schedule application
+recovery outside the callback.
+
+For a long-lived feed that should resume after `1000`, set
+`ReconnectOnNormalClose: true` before calling `Dial()`. The client waits
+at least `RecBackoffMin` before attempting a replacement and calls
+`SubscribeHandler` after reconnecting. Calling `Close()` cancels the retry.
+
+### Protocol keepalive
+
+Set `EnableProtocolPing: true` before dialing to send WebSocket ping frames at
+`PingInterval` without providing a `PingHandler`. An existing `PingHandler`
+still enables pings and is called after each successful ping.
+
 ## License
 
 [resilientws](https://github.com/ipanardian/resilientws) is licensed under the [MIT License](https://opensource.org/licenses/MIT).

@@ -140,6 +140,11 @@ func TestCloseCancelsHandshake(t *testing.T) {
 }
 
 func TestReconnectWithOneProviderSlot(t *testing.T) {
+	t.Run("forced", func(t *testing.T) { testReconnectWithOneProviderSlot(t, false) })
+	t.Run("normal-close", func(t *testing.T) { testReconnectWithOneProviderSlot(t, true) })
+}
+
+func testReconnectWithOneProviderSlot(t *testing.T, peerClose bool) {
 	first := make(chan struct{}, 1)
 	oldClosed := make(chan struct{}, 1)
 	rejected := make(chan struct{}, 1)
@@ -174,14 +179,33 @@ func TestReconnectWithOneProviderSlot(t *testing.T) {
 			return
 		}
 		defer conn.Close()
+		if peerClose {
+			_ = conn.SetReadDeadline(time.Now().Add(2 * time.Second))
+			if _, payload, err := conn.ReadMessage(); err != nil || string(payload) != "subscribe" {
+				t.Errorf("handshake %d subscription: got %q, %v", n, payload, err)
+				return
+			}
+			_ = conn.SetReadDeadline(time.Time{})
+		}
 		if n == 1 {
 			first <- struct{}{}
-			drainSocket(conn)
+			if peerClose {
+				if err := closeFromPeer(conn, websocket.CloseNormalClosure, "provider rotation"); err != nil {
+					t.Error(err)
+				}
+			} else {
+				drainSocket(conn)
+			}
 			oldClosed <- struct{}{}
 			<-releaseSlot
 			active.Store(false)
 			close(slotReleased)
 			return
+		}
+		if peerClose {
+			if err := conn.WriteMessage(websocket.TextMessage, []byte("fresh update")); err != nil {
+				t.Error(err)
+			}
 		}
 		reconnected <- struct{}{}
 		drainSocket(conn)
@@ -196,20 +220,41 @@ func TestReconnectWithOneProviderSlot(t *testing.T) {
 	ws := &Resws{HandshakeTimeout: 2 * time.Second, BackoffType: BackoffTypeFixed,
 		RecBackoffMin: 150 * time.Millisecond, RecBackoffMax: time.Second}
 	backoff := make(chan time.Duration, 4)
+	updates := make(chan string, 1)
+	if peerClose {
+		ws.ReconnectOnNormalClose = true
+		ws.SubscribeHandler = func() error {
+			return ws.WriteMessage(websocket.TextMessage, []byte("subscribe"))
+		}
+		ws.MessageHandler = func(_ int, payload []byte) { updates <- string(payload) }
+	}
 	ws.OnReconnecting(func(d time.Duration) { backoff <- d })
 	ws.Dial("ws" + strings.TrimPrefix(server.URL, "http"))
 	defer ws.Close()
 	receive(t, first, "first connection")
 	var wg sync.WaitGroup
-	for i := 0; i < 12; i++ {
-		wg.Add(1)
-		go func() { defer wg.Done(); ws.CloseAndReconnect() }()
+	triggerReconnects := func() {
+		for i := 0; i < 12; i++ {
+			wg.Add(1)
+			go func() { defer wg.Done(); ws.CloseAndReconnect() }()
+		}
+	}
+	if !peerClose {
+		triggerReconnects()
 	}
 	receive(t, oldClosed, "provider observing old connection close")
 	receive(t, rejected, "provider rejecting a replacement while the slot is held")
+	if peerClose {
+		triggerReconnects()
+	}
 	wg.Wait()
 	if n := attempts.Load(); n != 2 {
 		t.Fatalf("got %d attempts while the replacement handshake was pending, want 2", n)
+	}
+	if peerClose {
+		if d := receive(t, backoff, "backoff before first replacement"); d < ws.RecBackoffMin {
+			t.Fatalf("initial retry delay = %v, want at least %v", d, ws.RecBackoffMin)
+		}
 	}
 	release()
 	receive(t, slotReleased, "provider releasing slot")
@@ -218,6 +263,11 @@ func TestReconnectWithOneProviderSlot(t *testing.T) {
 		t.Fatalf("retry delay = %v, want at least %v", d, ws.RecBackoffMin)
 	}
 	receive(t, reconnected, "connection after provider releases slot")
+	if peerClose {
+		if got := receive(t, updates, "first update after resubscribe"); got != "fresh update" {
+			t.Fatalf("received %q after resubscribe, want fresh update", got)
+		}
+	}
 	if n := attempts.Load(); n != 3 {
 		t.Fatalf("got %d total attempts, want 3", n)
 	}
