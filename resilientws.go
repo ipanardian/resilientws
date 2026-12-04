@@ -65,6 +65,10 @@ type Resws struct {
 	// Headers to be sent with the connection
 	Headers http.Header
 
+	// EnableProtocolPing sends WebSocket ping frames without requiring a PingHandler.
+	// Leaving it false preserves the behavior of existing PingHandler users.
+	EnableProtocolPing bool
+
 	// Ping interval
 	PingInterval time.Duration
 
@@ -98,6 +102,10 @@ type Resws struct {
 	// Message handler
 	MessageHandler func(int, []byte)
 
+	// ReconnectOnNormalClose retries after a peer sends close code 1000.
+	// The zero value ends the session. It does not affect Close().
+	ReconnectOnNormalClose bool
+
 	// Ping handler
 	PingHandler func()
 
@@ -113,7 +121,7 @@ type Resws struct {
 	lifecycleMu    sync.Mutex
 	session        *dialSession
 	connCancel     context.CancelFunc
-	reconnect      chan struct{}
+	reconnect      *socketReconnect
 
 	// Backoff state that persists across reconnections
 	reconnectAttempts int
@@ -121,9 +129,10 @@ type Resws struct {
 	backoffMu         sync.RWMutex
 
 	// Event handlers
-	onReconnectingFn func(time.Duration)
-	onConnectedFn    func(string)
-	onErrorFn        func(error)
+	onReconnectingFn      func(time.Duration)
+	onConnectedFn         func(string)
+	onErrorFn             func(error)
+	onTerminalPeerCloseFn func(code int, reason string)
 
 	*websocket.Conn
 }
@@ -132,6 +141,11 @@ type dialSession struct {
 	ctx    context.Context
 	cancel context.CancelFunc
 	ready  chan struct{}
+}
+
+type socketReconnect struct {
+	requested   chan struct{}
+	normalClose bool // guarded by Resws.mu
 }
 
 type Logger interface {
@@ -220,7 +234,6 @@ func (r *Resws) parseURL(urlStr string) (string, error) {
 	}
 
 	u, err := url.Parse(urlStr)
-
 	if err != nil {
 		return "", fmt.Errorf("url: %s", err.Error())
 	}
@@ -263,6 +276,16 @@ func (r *Resws) OnError(fn func(err error)) {
 	defer r.mu.Unlock()
 
 	r.onErrorFn = fn
+}
+
+// OnTerminalPeerClose registers a callback for peer close 1000 or 1008 when
+// the configured policy ends the session. It runs on the read goroutine after
+// the socket is detached and outside the client's locks. Keep it brief.
+// Close() initiated by the application does not invoke this callback.
+func (r *Resws) OnTerminalPeerClose(fn func(code int, reason string)) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.onTerminalPeerCloseFn = fn
 }
 
 // OnConnected sets the connected handler
@@ -320,24 +343,30 @@ func (r *Resws) Close() {
 	if r.session != nil {
 		r.session.cancel()
 	}
-	r.detachSocketLocked()
+	r.detachSocketLocked(true)
 	r.mu.Unlock()
 }
 
 // detachSocketLocked closes the owned socket before the next handshake can start.
-func (r *Resws) detachSocketLocked() {
+func (r *Resws) detachSocketLocked(sendClose bool) {
 	if r.connCancel != nil {
 		r.connCancel()
 		r.connCancel = nil
 	}
 	if conn := r.Conn; conn != nil {
-		deadline := time.Now().Add(250 * time.Millisecond)
-		_ = conn.WriteControl(websocket.CloseMessage, websocket.FormatCloseMessage(websocket.CloseNormalClosure, ""), deadline)
+		if sendClose {
+			writeCloseCode(conn, websocket.CloseNormalClosure)
+		}
 		_ = conn.Close()
 	}
 	r.Conn = nil
 	r.reconnect = nil
 	r.isConnected = false
+}
+
+func writeCloseCode(conn *websocket.Conn, code int) {
+	deadline := time.Now().Add(250 * time.Millisecond)
+	_ = conn.WriteControl(websocket.CloseMessage, websocket.FormatCloseMessage(code, ""), deadline)
 }
 
 // CloseAndReconnect schedules a single replacement for the current connection.
@@ -351,8 +380,12 @@ func (r *Resws) requestReconnect(conn *websocket.Conn) {
 	if r.reconnect == nil || (conn != nil && conn != r.Conn) {
 		return
 	}
+	r.reconnect.signal()
+}
+
+func (reconnect *socketReconnect) signal() {
 	select {
-	case r.reconnect <- struct{}{}:
+	case reconnect.requested <- struct{}{}:
 	default:
 	}
 }
@@ -449,14 +482,15 @@ func (r *Resws) connect(s *dialSession, target string, dialer websocket.Dialer) 
 			return
 		}
 		connCtx, cancel := context.WithCancel(s.ctx)
-		reconnect := make(chan struct{}, 1)
+		reconnect := &socketReconnect{requested: make(chan struct{}, 1)}
 		r.connCancel = cancel
 		r.reconnect = reconnect
 		r.Conn = conn
 		r.lastConnect = time.Now()
 		r.isConnected = true
+		r.installCloseHandler(s, conn, r.MessageHandler != nil)
 
-		if r.PingHandler != nil && r.PongTimeout > 0 {
+		if r.protocolPingEnabled() && r.PongTimeout > 0 {
 			_ = conn.SetReadDeadline(time.Now().Add(r.PongTimeout))
 			conn.SetPongHandler(func(string) error {
 				return conn.SetReadDeadline(time.Now().Add(r.PongTimeout))
@@ -464,7 +498,7 @@ func (r *Resws) connect(s *dialSession, target string, dialer websocket.Dialer) 
 		}
 		go r.monitorConnectionStability(connCtx)
 		go r.processMessageQueue(connCtx, conn, target)
-		if r.PingHandler != nil {
+		if r.protocolPingEnabled() {
 			go r.heartbeat(connCtx, conn)
 		}
 		if r.MessageHandler != nil {
@@ -492,21 +526,70 @@ func (r *Resws) connect(s *dialSession, target string, dialer websocket.Dialer) 
 		select {
 		case <-s.ctx.Done():
 			return
-		case <-reconnect:
+		case <-reconnect.requested:
 		}
 
 		r.mu.Lock()
 		if r.Conn == conn {
-			r.detachSocketLocked()
+			r.detachSocketLocked(true)
 		}
+		normalClose := reconnect.normalClose
 		r.mu.Unlock()
 
+		if s.ctx.Err() != nil {
+			return
+		}
 		r.incrementReconnectAttempts()
-		if !r.waitReconnect(s.ctx, r.getReconnectBackoff()) {
+		delay := r.getReconnectBackoff()
+		if normalClose {
+			delay = max(delay, r.RecBackoffMin)
+		}
+		if !r.waitReconnect(s.ctx, delay) {
 			return
 		}
 		nextDelay, attempt = r.RecBackoffMin, 0
 	}
+}
+
+// Settle the close policy before the acknowledgment can make a concurrent
+// queued write fail. Such a failure must not restart a session that just ended.
+func (r *Resws) installCloseHandler(s *dialSession, conn *websocket.Conn, automaticReader bool) {
+	acknowledge := conn.CloseHandler()
+	conn.SetCloseHandler(func(code int, reason string) error {
+		if code != websocket.CloseNormalClosure && code != websocket.ClosePolicyViolation {
+			return acknowledge(code, reason)
+		}
+
+		r.mu.Lock()
+		if r.session != s || r.Conn != conn || s.ctx.Err() != nil {
+			r.mu.Unlock()
+			return nil
+		}
+		closeErr := &websocket.CloseError{Code: code, Text: reason}
+		r.lastErr = closeErr
+		// Manual reads historically retry on 1008; the automatic reader stops.
+		retry := (code == websocket.CloseNormalClosure && r.ReconnectOnNormalClose) ||
+			(code == websocket.ClosePolicyViolation && !automaticReader)
+		reconnect := r.reconnect
+		onTerminalPeerClose := r.onTerminalPeerCloseFn
+		if !retry {
+			s.cancel()
+		}
+		writeCloseCode(conn, code)
+		r.detachSocketLocked(false)
+		if retry {
+			reconnect.normalClose = code == websocket.CloseNormalClosure
+			reconnect.signal()
+		}
+		r.mu.Unlock()
+		if !retry && onTerminalPeerClose != nil {
+			onTerminalPeerClose(code, reason)
+		}
+		if !r.NonVerbose {
+			r.Logger.Info("WebSocket closed by peer: code=%d reason=%q", code, reason)
+		}
+		return nil
+	})
 }
 
 func (r *Resws) waitReconnect(ctx context.Context, delay time.Duration) bool {
@@ -707,13 +790,12 @@ func (r *Resws) reader(ctx context.Context, conn *websocket.Conn) {
 		case <-ctx.Done():
 			return
 		default:
-			if r.ReadDeadline > 0 && r.PingHandler == nil {
+			// Preserve the legacy PingHandler rule. An explicit protocol
+			// ping only owns the read deadline when PongTimeout is set.
+			if r.ReadDeadline > 0 && r.PingHandler == nil && !(r.EnableProtocolPing && r.PongTimeout > 0) {
 				_ = conn.SetReadDeadline(time.Now().Add(r.ReadDeadline))
 			}
 			msgType, msg, err := conn.ReadMessage()
-			if websocket.IsCloseError(err, websocket.CloseNormalClosure, websocket.ClosePolicyViolation) {
-				return
-			}
 			if err != nil {
 				if ctx.Err() == nil {
 					r.emitEvent(Event{Type: EventError, Error: err})
@@ -745,7 +827,6 @@ func (r *Resws) ReadMessage() (msgType int, msg []byte, err error) {
 	}
 	msgType, msg, err = conn.ReadMessage()
 	if websocket.IsCloseError(err, websocket.CloseNormalClosure) {
-		r.Close()
 		return msgType, msg, nil
 	}
 	if err != nil {
@@ -766,7 +847,6 @@ func (r *Resws) ReadJSON(v any) (err error) {
 	}
 	err = conn.ReadJSON(v)
 	if websocket.IsCloseError(err, websocket.CloseNormalClosure) {
-		r.Close()
 		return
 	}
 	if err != nil {
@@ -810,6 +890,10 @@ func (r *Resws) WriteJSON(v any) (err error) {
 	return
 }
 
+func (r *Resws) protocolPingEnabled() bool {
+	return r.EnableProtocolPing || r.PingHandler != nil
+}
+
 // heartbeat sends ping messages to the server to keep the connection alive
 func (r *Resws) heartbeat(ctx context.Context, conn *websocket.Conn) {
 	ticker := time.NewTicker(r.PingInterval)
@@ -823,7 +907,9 @@ func (r *Resws) heartbeat(ctx context.Context, conn *websocket.Conn) {
 			if err := conn.WriteControl(websocket.PingMessage, []byte{}, time.Now().Add(r.PingInterval)); err != nil {
 				return
 			}
-			r.PingHandler()
+			if r.PingHandler != nil {
+				r.PingHandler()
+			}
 		}
 	}
 }
